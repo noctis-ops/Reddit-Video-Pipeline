@@ -165,8 +165,9 @@ class Config:
     min_delay: float = 0.35                 # تأخير عشوائي احتراماً لحدود المعدل
     max_delay: float = 0.90
     proxy: Optional[str] = None
+    cookie_file: Optional[Path] = None       # ملف Cookie لجلسة متصفح موثّقة
     verbose: bool = False
-    use_oauth: bool = True
+    use_oauth: bool = True                   # استخدام OAuth عند توفّر تطبيق Reddit
 
     @property
     def temp_dir(self) -> Path:
@@ -615,10 +616,15 @@ class PostInfo:
 
 class RedditHarvester:
     """
-    طبقة جلب محصّنة:
-      - تقليد بصمة TLS لمتصفح حقيقي عبر curl_cffi (يتجاوز HTTP 403 الناتج عن Python TLS)
-      - تبديل تلقائي بين نقاط النهاية www / old / api + OAuth الاختياري (مجاني)
-      - yt-dlp كخط دفاع أخير لاكتشاف المنشورات ومسارات الوسائط عند تغيّر Reddit
+    طبقة جلب محصّنة ضد الحظر (اعتباراً من 2026):
+      - **الإذن إلزامي**: Reddit أغلقت نهايات `.json` غير الموثّقة (403) في مايو 2026.
+        لذلك نستخدم مسارين موثّقين ONLY:
+          1) OAuth رسمي عبر تطبيق Reddit (REDDIT_CLIENT_ID/SECRET) — أقصى استقرار.
+          2) جلسة متصفح موثّقة عبر ملف Cookie (token_v2) — المسار الوحيد المتاح
+             دون تطبيق Reddit جديد (Reddit أغلقت تقديم الطلبات الجديدة في أكتوبر 2026).
+      - تقليد بصمة TLS لمتصفح حقيقي عبر curl_cffi (يدعم مسار Cookies بدقة).
+      - **فحص ذاتي** عند التشغيل يكشف الحظر ويُبلّغ بوضوح بدل الفشل الصامت.
+      - yt-dlp كخط دفاع أخير لاكتشاف المنشورات ومسارات الوسائط عند تغيّر Reddit.
     """
 
     IMPERSONATE_TARGETS = ("chrome", "chrome124", "safari", "edge101")
@@ -628,8 +634,10 @@ class RedditHarvester:
         self.session = None
         self.impersonate_index = 0
         self.oauth_token: Optional[str] = None
+        self.cookie_jar: dict[str, str] = {}
         self._oauth_checked = False
         self._yt_dlp_available: Optional[bool] = None
+        self.auth_mode: str = "none"  # "oauth" | "cookie" | "none"
         if cffi_requests is not None:
             try:
                 target = self.IMPERSONATE_TARGETS[0]
@@ -641,6 +649,7 @@ class RedditHarvester:
                 )
             except Exception as exc:
                 log.warning("تعذّر تهيئة جلسة curl_cffi (%s)؛ سيتم استخدام المسار الاحتياطي.", exc)
+        self._load_cookies()
 
     def _browser_headers(self) -> dict[str, str]:
         return {
@@ -666,6 +675,52 @@ class RedditHarvester:
             except Exception:
                 self.session = None
 
+    def _load_cookies(self) -> None:
+        """
+        قراءة ملف Cookie لجلسة متصفح موثّقة. يدعم تنسيق Netscape (cookies.txt)
+        وتنسيق JSON (مستخرج من إضافة EditThisCookie أو Get cookies.txt LOCALLY).
+        وجود `token_v2` هو الشرط الأساسي لنجاح الطلبات غير الرسمية الموثّقة.
+        """
+        source = self.cfg.cookie_file
+        if not source:
+            return
+        source = Path(source)
+        if not source.exists():
+            log.warning("ملف Cookie غير موجود: %s", source)
+            return
+        try:
+            raw = source.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            log.warning("تعذّر قراءة ملف Cookie: %s", exc)
+            return
+        try:
+            stripped = raw.lstrip()
+            if stripped.startswith("{") or stripped.startswith("["):
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and item.get("name"):
+                            self.cookie_jar[str(item["name"])] = str(item.get("value", ""))
+                elif isinstance(data, dict):
+                    self.cookie_jar = {str(k): str(v) for k, v in data.items()}
+            else:
+                # Netscape format
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 7:
+                        self.cookie_jar[parts[5]] = parts[6]
+        except (ValueError, IndexError) as exc:
+            log.warning("ملف Cookie تالف أو غير مدعوم: %s", exc)
+            return
+        if self.cookie_jar:
+            log.info("تم تحميل %d Cookie من %s", len(self.cookie_jar), source.name)
+
+    def _cookie_header(self) -> str:
+        return "; ".join(f"{k}={v}" for k, v in self.cookie_jar.items())
+
     def _http_get(self, url: str, headers: Optional[dict[str, str]] = None,
                   stream: bool = False, timeout: Optional[int] = None,
                   allow_fingerprint_rotation: bool = True) -> Optional[Any]:
@@ -674,6 +729,8 @@ class RedditHarvester:
         يُرجع كائن الاستجابة أو None عند الفشل.
         """
         merged_headers = {**self._browser_headers(), **(headers or {})}
+        if self.cookie_jar:
+            merged_headers["Cookie"] = self._cookie_header()
         timeout = timeout or self.cfg.request_timeout
         for attempt in range(2 if allow_fingerprint_rotation else 1):
             if self.session is not None:
@@ -723,70 +780,144 @@ class RedditHarvester:
         except Exception:
             return None
 
-    def _ensure_oauth(self) -> None:
+    def resolve_auth(self) -> None:
         """
-        إذا وفّر المستخدم REDDIT_CLIENT_ID و REDDIT_CLIENT_SECRET (مجاناً من Reddit Apps)
-        نستخدم واجهة OAuth الرسمية لأقصى استقرار، وإلا نكمل بالمسار العام دون تعقيد.
+        تفعيل الإذن الموثّق — **إلزامي** منذ مايو 2026. مساران فقط متاحان:
+          1) تطبيق Reddit رسمي (OAuth client credentials) إذا وُجد REDDIT_CLIENT_ID/SECRET.
+          2) جلسة متصفح موثّقة عبر ملف Cookie (يحتوي token_v2) — المسار الوحيد
+             دون تطبيق جديد، لأن Reddit أغلقت تقديم طلبات التطبيقات الجديدة (أكتوبر 2026).
+        إذا لم ينجح أي مسار، يُضبط auth_mode="none" ويكشفه self_test بوضوح.
         """
         if self._oauth_checked:
             return
         self._oauth_checked = True
-        if not self.cfg.use_oauth:
+        self.auth_mode = "none"
+
+        # المسار 1: OAuth رسمي عبر تطبيق Reddit
+        if self.cfg.use_oauth:
+            client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip()
+            client_secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+            if client_id and client_secret:
+                try:
+                    import base64
+                    basic = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+                    headers = {
+                        "Authorization": f"Basic {basic}",
+                        "User-Agent": DEFAULT_USER_AGENT,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    }
+                    body = b"grant_type=client_credentials"
+                    if cffi_requests is not None and self.session is not None:
+                        resp = self.session.post(
+                            "https://www.reddit.com/api/v1/access_token",
+                            data=body, headers=headers, timeout=self.cfg.request_timeout,
+                        )
+                        payload = resp.json()
+                    else:
+                        req = Request("https://www.reddit.com/api/v1/access_token",
+                                      data=body, headers=headers)
+                        with urlopen(req, timeout=self.cfg.request_timeout) as resp:
+                            payload = json.loads(resp.read().decode("utf-8"))
+                    self.oauth_token = (payload or {}).get("access_token")
+                    if self.oauth_token:
+                        self.auth_mode = "oauth"
+                        log.info("تم تفعيل OAuth الرسمي لـ Reddit (أقصى استقرار).")
+                        return
+                    log.warning("OAuth مُفعّل لكن لم يصدر رمزاً (تحقق من الـ client_id/secret).")
+                except Exception as exc:
+                    log.warning("تعذّر الحصول على رمز OAuth (%s).", exc)
+
+        # المسار 2: جلسة متصفح موثّقة عبر Cookies
+        if self.cookie_jar.get("token_v2"):
+            self.auth_mode = "cookie"
+            log.info("تم تفعيل جلسة المتصفح الموثّقة عبر ملف Cookie (token_v2).")
             return
-        client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip()
-        client_secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
-        if not (client_id and client_secret):
-            return
-        try:
-            import base64
-            token = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-            headers = {
-                "Authorization": f"Basic {token}",
-                "User-Agent": DEFAULT_USER_AGENT,
-                "Content-Type": "application/x-www-form-urlencoded",
-            }
-            body = b"grant_type=client_credentials"
-            if cffi_requests is not None and self.session is not None:
-                resp = self.session.post(
-                    "https://www.reddit.com/api/v1/access_token",
-                    data=body, headers=headers, timeout=self.cfg.request_timeout,
-                )
-                payload = resp.json()
-            else:
-                req = Request("https://www.reddit.com/api/v1/access_token", data=body, headers=headers)
-                with urlopen(req, timeout=self.cfg.request_timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-            self.oauth_token = payload.get("access_token")
-            if self.oauth_token:
-                log.info("تم تفعيل OAuth الرسمي لـ Reddit (أقصى استقرار).")
-        except Exception as exc:
-            log.warning("تعذّر الحصول على رمز OAuth (%s)؛ سيُستخدم المسار العام.", exc)
+        if self.cookie_jar:
+            log.warning("ملف Cookie لا يحتوي على token_v2 — الجلسة ستكون غير موثّقة.")
 
     def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.oauth_token}"} if self.oauth_token else {}
+        """السطر التنسيقي للطلبات الموجهة إلى oauth.reddit.com."""
+        if self.oauth_token:
+            return {"Authorization": f"Bearer {self.oauth_token}"}
+        if self.cookie_jar.get("token_v2"):
+            # token_v2 من جلسة المتصفح يعمل كـ Bearer token على oauth.reddit.com
+            return {"Authorization": f"Bearer {self.cookie_jar['token_v2']}"}
+        return {}
+
+    def self_test(self) -> bool:
+        """
+        فحص ذاتي عند التشغيل: يتأكد من أن الإذن الموثّق فاعل ويكشف الحظر بوضوح
+        بدل الفشل الصامت. يُرجع True إذا نجح الاتصال وReddit تُرجع بيانات.
+        """
+        self.resolve_auth()
+        if self.auth_mode == "none":
+            print()
+            log.error("=" * 78)
+            log.error("لم يتم تفعيل أي مسار إذن موثّق لـ Reddit.")
+            log.error("Reddit أغلقت نهايات .json غير الموثّقة (403) اعتباراً من مايو 2026،")
+            log.error("لذا أصبح الإذن إلزامياً. اختر أحد المسارين:")
+            log.error("")
+            log.error("  الخيار 1 — تطبيق Reddit (OAuth) — الأفضل والأقوى:")
+            log.error("    1. افتح https://www.reddit.com/prefs/apps")
+            log.error("    2. أنشئ تطبيقاً جديداً (type: script، redirect غير مطلوب)")
+            log.error("    3. ضع الـ client id و secret في متغيرات البيئة:")
+            log.error("       setx REDDIT_CLIENT_ID \"your-id\"")
+            log.error("       setx REDDIT_CLIENT_SECRET \"your-secret\"")
+            log.error("")
+            log.error("  الخيار 2 — جلسة متصفح (بدون تطبيق):")
+            log.error("    1. سجّل الدخول إلى reddit.com في المتصفح")
+            log.error("    2. استخرج ملف Cookies (يحتوي token_v2) بواسطة إضافة")
+            log.error("       'Get cookies.txt LOCALLY' ثم احفظه")
+            log.error("    3. شغِل:  python reddit_hunter.py --cookie-file C:\\path\\cookies.txt")
+            log.error("")
+            log.error("  الخيار 3 — بروكسي جهاز منزلي إن كان اتصالك من شبكة مركزية.")
+            log.error("=" * 78)
+            return False
+
+        probe_url = f"https://oauth.reddit.com/api/v1/me"
+        response = self._http_get(probe_url, self._auth_headers())
+        if response is None:
+            log.error("الاتصال بـ Reddit فشل تماماً (تحقق من الإنترنت/البروكسي/DNS).")
+            return False
+        status = getattr(response, "status_code", 0)
+        if status == 200:
+            log.info("فحص الإذن الذاتي: ✓ Reddit موثّق ومتصل (الوضع: %s).", self.auth_mode)
+            return True
+        if status == 401:
+            log.error("الإذن غير صالح (401): تحقق من أن الـ token أو ملف Cookie لم ينتهي/غير صحيح.")
+        else:
+            log.error("فحص الإذن رُفض بـ HTTP %s. Reddit تحظر الطلبات غير الموثّقة الآن.", status)
+            try:
+                body = (getattr(response, "text", "") or "")[:200]
+                log.error("رد Reddit: %s", body)
+            except Exception:
+                pass
+        log.error("راجع المسارين في رسالة 'لم يتم تفعيل أي مسار إذن' أعلاه.")
+        return False
 
     def fetch_listing(self, subreddit: str) -> list[dict[str, Any]]:
-        """جلب أقوى المنشورات تفاعلاً من مجتمع واحد عبر سلسلة نقاط احتياطية."""
-        self._ensure_oauth()
+        """
+        جلب أقوى المنشورات تفاعلاً من مجتمع واحد.
+        المسار الأساسي هو oauth.reddit.com الموثّق؛ إذا رُفض (403) يُبلّغ بوضوح
+        وينتقل إلى yt-dlp كخط دفاع أخير.
+        """
+        self.resolve_auth()
         tf = self.cfg.timeframe
         limit = self.cfg.posts_per_subreddit
-        endpoints: list[tuple[str, dict[str, str]]] = []
-        if self.oauth_token:
-            endpoints.append((
-                f"https://oauth.reddit.com/r/{subreddit}/top?t={tf}&limit={limit}&raw_json=1",
-                self._auth_headers(),
-            ))
-        endpoints.extend([
-            (f"https://www.reddit.com/r/{subreddit}/top.json?t={tf}&limit={limit}&raw_json=1", {}),
-            (f"https://old.reddit.com/r/{subreddit}/top/.json?t={tf}&limit={limit}&raw_json=1", {}),
-            (f"https://api.reddit.com/r/{subreddit}/top?t={tf}&limit={limit}&raw_json=1", {}),
-        ])
-        for url, extra_headers in endpoints:
-            payload = self._http_json(url, extra_headers)
-            children = self._children_from_payload(payload)
-            if children:
-                return children
-            time.sleep(random.uniform(0.25, 0.6))
+
+        # المسار الأساسي: واجهة OAuth الموثّقة (تعمل مع token OAuth أو token_v2 Cookie)
+        primary = (
+            f"https://oauth.reddit.com/r/{subreddit}/top?t={tf}&limit={limit}&raw_json=1",
+            self._auth_headers(),
+        )
+        payload = self._http_json(primary[0], primary[1])
+        children = self._children_from_payload(payload)
+        if children:
+            return children
+        if self.auth_mode != "none":
+            log.debug("r/%s: oauth.reddit.com لم يُرجع بيانات (ربما مجتمع خاص/محظور).", subreddit)
+
+        # محاولة أخيرة عبر yt-dlp (يستخدم مسارات اكتشاف مختلفة)
         return self._fetch_listing_via_ytdlp(subreddit)
 
     @staticmethod
@@ -1293,6 +1424,7 @@ class RunReport:
     discovered: int = 0
     downloaded: int = 0
     accepted: int = 0
+    auth_ok: bool = False
     rejected: Counter[str] = field(default_factory=Counter)
     rejection_samples: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     batches_ready: list[str] = field(default_factory=list)
@@ -1310,6 +1442,7 @@ class RunReport:
             "discovered": self.discovered,
             "downloaded": self.downloaded,
             "accepted": self.accepted,
+            "auth_ok": self.auth_ok,
             "rejected_total": sum(self.rejected.values()),
             "rejected_by_reason": dict(self.rejected),
             "rejection_samples": dict(self.rejection_samples),
@@ -1462,6 +1595,13 @@ class RedditHunterPipeline:
         self.prepare_workspace()
         self._print_banner()
 
+        # فحص ذاتي إلزامي: يكشف الحظر والإذن قبل محاولة الزحف (لا فشل صامت)
+        self.report.auth_ok = self.harvester.self_test()
+        if not self.report.auth_ok:
+            self._print_report()
+            self._save_report()
+            return self.report
+
         quotas = self._batch_quota()
         completed: dict[str, int] = {cat: 0 for cat in self.cfg.categories}
         pools: dict[str, list[PostInfo]] = {}
@@ -1469,7 +1609,7 @@ class RedditHunterPipeline:
         active_categories = [c for c in self.cfg.categories if quotas.get(c, 0) > 0]
 
         try:
-            # جولة تناوب عادلة: كل تصنيف يملأ دفعته دون أن يحتكرstrained الجولة
+            # جولة تناوب عادلة: كل تصنيف يملأ دفعته دون أن يحتكر الجولة
             while any(completed[c] < quotas[c] for c in active_categories) and attempts < self.cfg.max_attempts:
                 for category in active_categories:
                     while completed[category] < quotas[category] and attempts < self.cfg.max_attempts:
@@ -1540,6 +1680,13 @@ class RedditHunterPipeline:
                  self.cfg.min_max_dimension, self.cfg.min_duration, self.cfg.max_duration)
         log.info("قاعدة البصمات  : %s (%d مقطع مسجّل)",
                  self.cfg.hash_db_path.name, len(self.hashes.entries))
+        # عرض حالة الإذن بوضوح (إلزامي منذ مايو 2026)
+        self.harvester.resolve_auth()
+        mode_label = {"oauth": "OAuth رسمي ✓", "cookie": "Cookie متصفح موثّق ✓",
+                      "none": "✗ غير موثّق (سيُكشف الفحص الذاتي)"}.get(self.harvester.auth_mode, "غير معروف")
+        log.info("حالة الإذن     : %s", mode_label)
+        if self.cfg.cookie_file:
+            log.info("ملف Cookie     : %s", self.cfg.cookie_file)
         print()
 
     def _print_report(self) -> None:
@@ -1549,6 +1696,8 @@ class RedditHunterPipeline:
         print("\033[1;92m" + "=" * 78 + "\033[0m")
         log.info("المنشورات المكتشفة : %d", self.report.discovered)
         log.info("الوسائط المُنزّلة   : %d", self.report.downloaded)
+        auth_state = "\033[92m✓ موثّق\033[0m" if self.report.auth_ok else "\033[91m✗ غير موثّق / محظور\033[0m"
+        log.info("حالة الإذن          : %s", auth_state)
         log.success("المقاطع المقبولة   : %d", self.report.accepted)
         log.info("المقاطع المرفوضة   : %d", sum(self.report.rejected.values()))
         for code, count in self.report.rejected.most_common():
@@ -1598,6 +1747,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
                         help="قائمة تصنيفات مفصولة بفواصل (افتراضي: الكل)")
     parser.add_argument("--proxy", type=str, default=None,
                         help="بروكسي اختياري مثل http://127.0.0.1:7890")
+    parser.add_argument("--cookie-file", type=str, default=None,
+                        help="مسار ملف Cookie لجلسة متصفح موثّقة (يحتوي token_v2)")
     parser.add_argument("--ffmpeg-dir", type=str, default=None,
                         help="مجلد يحتوي ffmpeg.exe و ffprobe.exe إن لم يكونا في PATH")
     parser.add_argument("--no-oauth", action="store_true",
@@ -1625,6 +1776,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> Config:
         max_attempts=max(1, args.max_attempts),
         categories=categories,
         proxy=args.proxy,
+        cookie_file=Path(args.cookie_file) if args.cookie_file else None,
         verbose=args.verbose,
         use_oauth=not args.no_oauth,
     )
@@ -1645,7 +1797,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         except (ValueError, OSError):
             pass
     pipeline.run()
-    return 0
+    return 0 if pipeline.report.auth_ok else 1
 
 
 if __name__ == "__main__":

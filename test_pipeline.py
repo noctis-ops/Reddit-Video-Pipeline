@@ -130,6 +130,11 @@ check("PostInfo reddit_url", info.reddit_url == "https://www.reddit.com/comments
 class MockHarvester:
     def __init__(self, cfg):
         self._real = rh.RedditHarvester(cfg)
+        self.auth_mode = "oauth"
+    def resolve_auth(self):
+        pass
+    def self_test(self):
+        return True
     def fetch_listing(self, sub):
         return [{"id": "p1", "title": "Funny kid fall", "subreddit": "kidsarefuckingstupid",
                  "author": "a", "score": 500, "permalink": "/r/x/comments/p1/",
